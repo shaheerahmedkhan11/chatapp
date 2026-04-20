@@ -1,0 +1,95 @@
+# cloudbuild.yaml
+substitutions:
+  _REGION: us-central1
+  _REPO: chatapp
+  _SERVICE: chat-server
+  _IMAGE: ${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE}
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+  # Run independent steps in parallel where possible
+  dynamic_substitutions: true
+
+steps:
+
+  # ── Step 1: Run tests before building anything ─────────────────────────────
+  - name: node:20-slim
+    id: test
+    entrypoint: npm
+    args: [ci, --prefer-offline]
+  - name: node:20-slim
+    id: run-tests
+    entrypoint: npm
+    args: [test, --if-present]
+    waitFor: [test]
+
+  # ── Step 2: Build the Docker image ─────────────────────────────────────────
+  - name: gcr.io/cloud-builders/docker
+    id: build
+    args:
+      - build
+      - --platform=linux/amd64
+      - --tag=${_IMAGE}:${SHORT_SHA}   # immutable tag — the exact commit
+      - --tag=${_IMAGE}:latest         # floating tag — always points to newest
+      - --cache-from=${_IMAGE}:latest  # pull previous image to warm layer cache
+      - .
+    waitFor: [run-tests]
+
+  # ── Step 3: Push both tags to Artifact Registry ────────────────────────────
+  - name: gcr.io/cloud-builders/docker
+    id: push-sha
+    args: [push, "${_IMAGE}:${SHORT_SHA}"]
+    waitFor: [build]
+
+  - name: gcr.io/cloud-builders/docker
+    id: push-latest
+    args: [push, "${_IMAGE}:latest"]
+    waitFor: [build]
+
+  # ── Step 4: Deploy to Cloud Run ────────────────────────────────────────────
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    id: deploy
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - ${_SERVICE}
+      - --image=${_IMAGE}:${SHORT_SHA}   # always deploy the exact commit SHA
+      - --region=${_REGION}
+      - --platform=managed
+      - --allow-unauthenticated
+      - --memory=512Mi
+      - --cpu=1
+      - --min-instances=0
+      - --max-instances=10
+      - --set-secrets=DATABASE_URL=DATABASE_URL:latest,API_KEY=API_KEY:latest
+    waitFor: [push-sha]
+
+  # ── Step 5: Verify the new revision is actually serving traffic ────────────
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    id: verify
+    entrypoint: bash
+    args:
+      - -c
+      - |
+          URL=$(gcloud run services describe ${_SERVICE} \
+            --region=${_REGION} \
+            --format='value(status.url)')
+          echo "Hitting $URL/health ..."
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$URL/health")
+          if [ "$STATUS" != "200" ]; then
+            echo "Health check failed with status $STATUS — rolling back"
+            gcloud run services update-traffic ${_SERVICE} \
+              --region=${_REGION} \
+              --to-revisions=LATEST=0
+            exit 1
+          fi
+          echo "Health check passed — deployment complete"
+    waitFor: [deploy]
+
+# Store the final image so Cloud Build tags it in the registry UI
+images:
+  - ${_IMAGE}:${SHORT_SHA}
+  - ${_IMAGE}:latest
+
+timeout: 1200s  # 20 min max — fail fast rather than hang forever
